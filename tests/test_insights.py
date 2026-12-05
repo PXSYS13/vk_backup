@@ -100,6 +100,7 @@ def test_stats_page_has_no_scripts_and_no_inline_styles(built):
     out, _store = built
     page = (out / "stats" / "index.html").read_text(encoding="utf-8")
     assert "Мой ВКонтакте в цифрах" in page and "Пётр Тестов" in page
+    assert "#m100" in page and "%23m100" not in page
     # Странице архива запрещены и скрипты, и атрибут style: графики — атрибутами SVG
     assert "<script" not in page and not re.search(r"\sstyle=", page)
     index = (out / "index.html").read_text(encoding="utf-8")
@@ -228,3 +229,28 @@ def test_document_named_like_a_program_page_gets_another_name():
 
 def test_retry_now_when_idle(client):
     assert client.post("/api/retry-now", json={}).json()["ok"] is False
+
+
+def test_on_this_day_skips_missing_photo_files(built):
+    out, store = built
+    # Фото 1001_9001 датировано 6 мая 2014; добавим file, которого нет на диске
+    photo = store.get("photo", "1001_9001")
+    photo["file"] = "photos/test/missing.jpg"
+    store.put("photo", "1001_9001", photo)
+    now = time.mktime((2017, 5, 6, 12, 0, 0, 0, 0, -1))
+    assert stats.on_this_day(store, now)["photos"] == []
+    # После появления файла на диске фото показывается
+    p = out / "photos" / "test" / "missing.jpg"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"jpg")
+    assert len(stats.on_this_day(store, now)["photos"]) == 1
+
+
+def test_archive_endpoint_hides_part_and_uppercase_db(client, archive_zip, tmp_path):
+    _ready(client, archive_zip, tmp_path)
+    out = tmp_path / "out"
+    part = out / "photos" / "loading.jpg.part"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(b"half")
+    assert client.get("/archive/photos/loading.jpg.part").status_code == 404
+    assert client.get(f"/archive/{DB_NAME.upper()}").status_code == 404

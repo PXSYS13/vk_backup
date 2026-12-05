@@ -161,3 +161,122 @@ def test_videos_music_docs_wall(archive):
     assert posts[1]["author"] == "Пётр Тестов" and posts[1]["author_id"] == 2002
     comments = parse.wall_page(archive.read("wall/10/comments0.html"))
     assert comments[0]["id"] == 12 and comments[0]["post_id"] == 10 and comments[0]["author"] == "Анна Пример"
+
+
+def test_parse_edge_cases_and_old_archive_variants(tmp_path):
+    # Английские даты и даты до 1970 года (на Windows mktime бросает OSError)
+    assert parse.parse_date("28 May 2013 at 9:05:48 pm") == _ts(2013, 5, 28, 21, 5, 48)
+    assert parse.parse_date("1 янв 1960 в 0:00:00") is None
+    # Чужой домен с vk.com в пути не считается ссылкой на профиль ВК
+    assert parse.owner_from_link("https://evil.com/vk.com/id1") is None
+    assert parse.owner_from_link("https://m.vk.ru/club42") == -42
+    # Имя отправителя с запятой без ссылки
+    page_msg = fake_archive.page(["Профиль", "Сообщения", "Чат"], fake_archive.msg(
+        500, "ООО «Рога, копыта», 5 мар 2016 в 18:00:00", "Привет", ""), 2)
+    msgs = parse.messages_page(page_msg)
+    assert msgs[0]["from_name"] == "ООО «Рога, копыта»" and msgs[0]["date"] == _ts(2016, 3, 5, 18, 0, 0)
+    # Обратный порядок атрибутов в <img> и одинарные кавычки
+    photo_html = fake_archive.page(["Профиль", "Фото"], f"""<div class='item'>
+      <div class='item__main'><a href='https://vk.ru/photo1001_77'><img alt='1001_77' src='{fake_archive.PHOTO_URL}'></a></div>
+      <div class='item__main'>Подпись</div>
+      <div class='item__main'><a href='https://vk.ru/photo1001_77'>vk.ru/photo1001_77</a></div>
+    </div>""", 2)
+    photos = parse.photos_page(photo_html)
+    assert len(photos) == 1 and photos[0]["key"] == "1001_77" and photos[0]["text"] == "Подпись"
+    # Стена с переносом строки и вложенными <div> внутри текста записи
+    wall_html = fake_archive.page(["Профиль", "Стена"], """<div class="item">
+      <div class='item__main'><div>
+        <div>Вложенный блок</div>
+        Текст записи
+        <div class="kludges"><div class="attachment">
+          <div class="attachment__description">Фотография</div>
+          <a class='attachment__link' href='https://vk.com/photo1001_9002'>https://vk.com/photo1001_9002</a>
+        </div></div>
+      </div></div>
+      <div class='item__main'><div class='clear_fix'><a href="https://vk.com/wall1001_55" class="post__link fl_l">link</a></div></div>
+      <div class='item__tertiary'><span>You 7 May 2014 at 10:34</span></div>
+    </div>""", 1)
+    posts = parse.wall_page(wall_html)
+    assert len(posts) == 1 and posts[0]["id"] == 55 and posts[0]["out"]
+    assert "Текст записи" in posts[0]["text"] and len(posts[0]["attachments"]) == 1
+    # Музыка с дефисом и без длительности
+    audio_html = '<div class="audio__title">Исполнитель - Трек</div>'
+    assert parse.audios_page(audio_html) == [{"artist": "Исполнитель", "title": "Трек", "duration": ""}]
+
+
+def test_archive_zip_prefix_prefers_shallow_root_and_ignores_macosx(tmp_path):
+    import zipfile
+    from vkbackup.archive import is_vk_archive_zip
+
+    zpath = tmp_path / "weird.zip"
+    with zipfile.ZipFile(zpath, "w") as z:
+        # Вложенный index.html и мусор __MACOSX идут раньше корня архива
+        z.writestr("__MACOSX/._index.html", b"junk")
+        z.writestr("Archive/photos/index.html", b"sub")
+        z.writestr("Archive/index.html", fake_archive.files()["index.html"].encode("cp1251"))
+        z.writestr("Archive/photos/photo-albums.html", fake_archive.files()["photos/photo-albums.html"].encode("cp1251"))
+    assert is_vk_archive_zip(zpath)
+    with Archive(zpath) as a:
+        assert a.exists("photos/photo-albums.html")
+        assert a.owner_id() == fake_archive.OWNER_ID
+
+
+def test_protocol_relative_urls_and_skipped_media_hosts():
+    assert parse.normalize_url(" //sun9-1.userapi.com/a.jpg ") == "https://sun9-1.userapi.com/a.jpg"
+    assert parse.is_file_url("//sun9-1.userapi.com/a.jpg")
+    assert parse.non_cdn_media_host("https://sun9-1.userapi.com/a.jpg") is None
+    assert parse.non_cdn_media_host("https://vk.com/photo1_2") is None
+    assert parse.non_cdn_media_host("https://vk.ru/doc1_2") is None
+    assert parse.non_cdn_media_host("https://m.vk.com/video1_2") is None
+    assert parse.non_cdn_media_host("https://vk.com/wall1_2") is None
+    assert parse.non_cdn_media_host("https://vk.com/id1") is None
+    assert parse.non_cdn_media_host("https://vk.com/club1") is None
+    assert parse.non_cdn_media_host("https://vk.me/short") is None
+    assert parse.non_cdn_media_host("https://pp.vk.me/c123/a.jpg") == "pp.vk.me"
+    assert parse.non_cdn_media_host("//legacy-cdn.example/x.png") == "legacy-cdn.example"
+
+    skipped: dict[str, int] = {}
+    info_html = fake_archive.page(["Профиль"], """
+      <div class="item"><div class="item__tertiary">Фотография</div>
+      <img src="//sun9-12.userapi.com/ava.jpg"></div>
+    """, 1)
+    assert parse.page_info(info_html, skipped=skipped)["avatar_url"] == "https://sun9-12.userapi.com/ava.jpg"
+
+    photo_html = fake_archive.page(["Фото"], """
+      <div class="item">
+        <div class="item__main"><a href="https://vk.com/photo1_1"><img src="//sun9-1.userapi.com/p1.jpg" alt="1_1"></a></div>
+      </div>
+      <div class="item">
+        <div class="item__main"><a href="https://vk.com/photo1_2"><img src="//pp.vk.me/c1/p2.jpg" alt="1_2"></a></div>
+      </div>
+    """, 2)
+    photos = parse.photos_page(photo_html, skipped=skipped)
+    assert photos[0]["url"] == "https://sun9-1.userapi.com/p1.jpg"
+    assert photos[1]["url"] is None
+
+    video_html = fake_archive.page(["Видео"], """
+      <div class="item">
+        <div class="item__main"><a href="https://vk.com/video1_9">
+          <div class="video-thumb__image" style="background-image: url( ' //iv.okcdn.ru/getVideoPreview?id=9 ' );"></div>
+        </a></div>
+      </div>
+      <div class="item">
+        <div class="item__main"><a href="https://vk.com/video1_10">
+          <div class="video-thumb__image" style="background-image: url( https://legacy-vid.example/t.jpg );"></div>
+        </a></div>
+      </div>
+    """, 2)
+    videos = parse.videos_page(video_html, skipped=skipped)
+    assert videos[0]["thumb_url"] == "https://iv.okcdn.ru/getVideoPreview?id=9"
+    assert videos[1]["thumb_url"] is None
+
+    # Ссылки «Ссылка» (example.org) и страницы vk.com/doc не считаются потерянными CDN
+    msg_html = fake_archive.page(["Сообщения"], fake_archive.msg(
+        901, "Вы, 1 янв 2020 в 10:00:00", "",
+        fake_archive.att("Фотография", "//pp.vk.me/c2/m.jpg")
+        + fake_archive.att("Файл", "https://vk.com/doc1_5")
+        + fake_archive.att("Ссылка", "https://example.org/news"),
+    ), 2)
+    msgs = parse.messages_page(msg_html, skipped=skipped)
+    assert msgs[0]["attachments"][0]["link"] == "https://pp.vk.me/c2/m.jpg"
+    assert skipped == {"pp.vk.me": 2, "legacy-vid.example": 1}

@@ -16,29 +16,46 @@ ICONS = {"video": "▶", "audio": "♪", "file": "📄", "link": "↗", "sticker
          "graffiti": "✎", "story": "◷", "market": "₽", "article": "≡", "playlist": "♪"}
 
 
-def local(att: dict, root: Path) -> str | None:
+def local(att: dict, root: Path, recovered_path: str | None = None) -> str | None:
     """Путь скачанного файла (от корня архива) или None, если файла на диске нет."""
-    path = att.get("file")
-    return path if path and exists(root, path) else None
+    for path in (att.get("file"), recovered_path):
+        if path and exists(root, path):
+            return path
+    return None
 
 
-def render(items: list | None, depth: int, root: Path, photo_lookup=None) -> str:
+def _recovered_for(att: dict, idx: int, recovered: dict[str, str] | None, ref_prefix: str | None) -> str | None:
+    if not recovered:
+        return None
+    if ref_prefix:
+        found = recovered.get(f"{ref_prefix}:{idx}")
+        if found:
+            return found
+    link = att.get("link")
+    if link and att.get("kind") == "file":
+        return recovered.get(f"doc:{link}")
+    return None
+
+
+def render(items: list | None, depth: int, root: Path, photo_lookup=None,
+           *, recovered: dict[str, str] | None = None, ref_prefix: str | None = None) -> str:
     """Все вложения одного сообщения или записи. photo_lookup(ссылка) — локальный файл фото
     по ссылке vk.com/photo… (на стене ВК даёт только такие ссылки, а сами фото — в альбомах)."""
     photos: list[str] = []
     parts: list[str] = []
-    for att in items or []:
+    for idx, att in enumerate(items or [], 1):
         if not isinstance(att, dict):
             continue
+        rec = _recovered_for(att, idx, recovered, ref_prefix)
         if att.get("kind") in ("photo", "graffiti"):
-            path = local(att, root) or (photo_lookup(att.get("link")) if photo_lookup else None)
+            path = local(att, root, rec) or (photo_lookup(att.get("link")) if photo_lookup else None)
             if path:
                 src = h(rel(path, depth))
                 photos.append(f'<a href="{src}" target="_blank"><img src="{src}" alt="" loading="lazy"></a>')
             else:
                 parts.append(_label(att, "фото не скачалось" if att.get("url") else ""))
         else:
-            parts.append(_one(att, depth, root))
+            parts.append(_one(att, depth, root, rec))
     out = ""
     if photos:
         cls = "photos single" if len(photos) == 1 else "photos"
@@ -57,9 +74,9 @@ def _label(att: dict, note: str = "") -> str:
             f'<span>{label}{note_html}<span class="tiny">{tail}</span></span></div>')
 
 
-def _one(att: dict, depth: int, root: Path) -> str:
+def _one(att: dict, depth: int, root: Path, recovered_path: str | None = None) -> str:
     kind = att.get("kind")
-    path = local(att, root)
+    path = local(att, root, recovered_path)
     if kind == "voice":
         if path:
             return f'<div><audio controls preload="none" src="{h(rel(path, depth))}"></audio></div>'
@@ -87,12 +104,14 @@ def _one(att: dict, depth: int, root: Path) -> str:
     return _label(att)
 
 
-def text_summary(items: list | None, root: Path) -> list[str]:
+def text_summary(items: list | None, root: Path, *,
+                 recovered: dict[str, str] | None = None, ref_prefix: str | None = None) -> list[str]:
     """Вложения для TXT-версии: «[Фотография: messages/…/photos/1_1.jpg]», «[Видеозапись: ссылка]»."""
     out = []
-    for att in items or []:
+    for idx, att in enumerate(items or [], 1):
         if not isinstance(att, dict):
             continue
-        detail = local(att, root) or att.get("link") or ""
+        rec = _recovered_for(att, idx, recovered, ref_prefix)
+        detail = local(att, root, rec) or att.get("link") or ""
         out.append(f"[{att.get('label') or att.get('kind')}{': ' + detail if detail else ''}]")
     return out

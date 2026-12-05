@@ -150,7 +150,7 @@ function askCard() {
 
 // ── «Нас поддерживают»: копия общего списка автора, пришедшая с программой ──
 const BACKERS_PAGE = 9;
-const backers = {data: null, busy: false, shown: BACKERS_PAGE};
+const backers = {data: null, busy: false, failed: false, shown: BACKERS_PAGE};
 const CURRENCY_SIGN = {RUB: '₽', USD: '$', EUR: '€'};
 const money = (amount, currency) => `${num(amount)} ${CURRENCY_SIGN[currency] || currency}`;
 // «2026-10-30» → «30 октября 2026»: дата без времени, сдвигать её по часовому поясу нельзя
@@ -164,8 +164,9 @@ async function loadBackers() {
   backers.busy = true;
   try {
     backers.data = await api('/api/supporters');
+    backers.failed = false;
   } catch (e) {
-    backers.data = {supporters: [], top: [], people: 0};
+    backers.failed = true;
   } finally {
     backers.busy = false;
   }
@@ -189,8 +190,12 @@ function topBackerCard(p, i) {
 function backersSection() {
   const d = backers.data;
   if (!d) {
-    loadBackers();
-    return '<div class="card" id="supporters"><h2>Нас поддерживают</h2><p class="muted mt-8">Загружаю…</p></div>';
+    if (!backers.failed) {
+      loadBackers();
+      return '<div class="card" id="supporters"><h2>Нас поддерживают</h2><p class="muted mt-8">Загружаю…</p></div>';
+    }
+    return `<div class="card" id="supporters"><h2>Нас поддерживают</h2>
+      <div class="empty">${icon('heart')}Не получилось загрузить список — обновите страницу</div></div>`;
   }
   const list = d.supporters || [], top = d.top || [];
   const people = d.people ? `Спасибо ${num(d.people)} ${word(d.people, 'человеку', 'людям', 'людям')}, которые помогли проекту` : '';

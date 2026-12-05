@@ -7,19 +7,20 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import sys
+import threading
 import webbrowser
-import zipfile
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-from vkbackup import APP_VERSION, firewall, media, stats, supporters
-from vkbackup.archive import Archive, NotAnArchive
+from vkbackup import APP_VERSION, firewall, media, recovery, stats, supporters
+from vkbackup.archive import Archive, NotAnArchive, is_vk_archive_zip
 from vkbackup.backup import SECTION_TITLES, SECTIONS, Backup, render_archive
 from vkbackup.files import is_program_page, long_path
 from vkbackup.store import DB_NAME, Store
@@ -33,6 +34,8 @@ backup = Backup()
 PROGRAM_SUBDIRS = ("vkbackup", "webapp", "webui_assets", "tests", "logs", ".git", ".venv", ".uv")
 # Поиск отдаёт по столько сообщений за раз: «Показать ещё» просит следующую порцию
 SEARCH_LIMIT = 500
+# Ограничение размера JSON при офлайн-импорте свежих ссылок
+MAX_IMPORT_BYTES = 10 * 1024 * 1024
 
 # В папке архива лежат и страницы программы, и файлы, которые прислали люди. Чужой .html или .svg,
 # открытый с адреса программы, работал бы от её имени: прочитал бы /api/search и увёл переписку.
@@ -74,6 +77,7 @@ def _archive_stats(folder: Path) -> dict | None:
             **dashboard.counts(store),
             "media": store.media_stats(media.MAX_TRIES),
             "failed": store.failed_media(20),
+            "waiting_sample": store.waiting_media_items(20, media.MAX_TRIES),
             "index": (folder / "index.html").exists(),
             "stats_page": (folder / "stats" / "index.html").exists(),
             "name": (store.get("profile", "me") or {}).get("name") or "",
@@ -98,21 +102,23 @@ def status() -> dict:
 
 @router.get("/api/find-archives")
 def find_archives() -> dict:
-    """ZIP-архивы ВК в «Загрузках»: внутри есть messages/index-messages.html или index.html с метками ВК."""
+    """ZIP-архивы ВК в «Загрузках»: включая неполные архивы (например, только фото или стена)."""
     found = []
     folder = paths.DOWNLOADS_DIR
+    candidates: list[tuple[float, int, Path]] = []
     try:
-        candidates = sorted(folder.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)[:40]
+        for p in folder.glob("*.zip"):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            candidates.append((st.st_mtime, st.st_size, p))
     except OSError:
         candidates = []
-    for zip_path in candidates:
-        try:
-            with zipfile.ZipFile(zip_path) as z:
-                if any(n.endswith("messages/index-messages.html") for n in z.namelist()):
-                    st = zip_path.stat()
-                    found.append({"path": str(zip_path), "size": st.st_size, "modified": st.st_mtime})
-        except (OSError, zipfile.BadZipFile):
-            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for mtime, size, zip_path in candidates[:40]:
+        if is_vk_archive_zip(zip_path):
+            found.append({"path": str(zip_path), "size": size, "modified": mtime})
     return {"folder": str(folder), "archives": found}
 
 
@@ -180,6 +186,8 @@ def start() -> dict:
     settings = config.load()
     archive, _owner = _check_archive(settings["archive"])
     folder = _check_folder(settings["folder"])
+    if not settings["sections"]:
+        raise HTTPException(400, "Отметьте хотя бы один раздел в «Настройке»")
     if not backup.start(archive, folder, settings["sections"], settings["download"]):
         return _resp(False, "Бэкап уже идёт")
     log.info("бэкап запущен: разделы %s, скачивать файлы: %s", ",".join(settings["sections"]),
@@ -219,19 +227,34 @@ def retry_failed() -> dict:
     return _resp(True, f"Вернул в очередь: {n}. Нажмите «Сохранить» — программа попробует их снова.")
 
 
-# Статистика считается за секунды и меняется только с новыми сообщениями: держим последнюю
+# Статистика считается за секунды и меняется только с новыми данными: держим последнюю под замком
 _stats_cache: dict[tuple, dict] = {}
+_stats_lock = threading.Lock()
 
 
 @router.get("/api/stats")
 def get_stats() -> dict:
     store, folder = _store()
     try:
-        key = (str(folder), store.message_count(), store.count("friend"), store.count("photo"))
-        if key not in _stats_cache:
-            _stats_cache.clear()
-            _stats_cache[key] = stats.compute(store)
-        return {**_stats_cache[key], "on_this_day": stats.on_this_day(store)}
+        key = (
+            str(folder),
+            store.get_progress("imported_at"),
+            store.message_count(),
+            store.count("conversation"),
+            store.count("friend"),
+            store.count("photo"),
+            store.count("post"),
+            store.count("track"),
+        )
+        with _stats_lock:
+            cached = _stats_cache.get(key)
+        if cached is None:
+            computed = stats.compute(store)
+            with _stats_lock:
+                _stats_cache.clear()
+                _stats_cache[key] = computed
+            cached = computed
+        return {**cached, "on_this_day": stats.on_this_day(store)}
     finally:
         store.close()
 
@@ -274,6 +297,70 @@ def get_dashboard() -> dict:
     return dashboard.build(archive, Path(settings["folder"]), settings["download"])
 
 
+@router.get("/api/export-recovery-manifest")
+def export_recovery_manifest() -> JSONResponse:
+    """Офлайн-экспорт списка недокачанных файлов и «только ссылок» для восстановления."""
+    store, _folder = _store()
+    try:
+        manifest = recovery.export_manifest(store)
+    finally:
+        store.close()
+    return JSONResponse(
+        manifest,
+        headers={"Content-Disposition": 'attachment; filename="recovery-manifest.json"'},
+    )
+
+
+@router.post("/api/import-urls")
+async def import_urls(request: Request) -> dict:
+    """Офлайн-импорт JSON-карты свежих CDN-ссылок в очередь скачивания (через замок)."""
+    if backup.running():
+        raise HTTPException(409, "Дождитесь конца бэкапа")
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_IMPORT_BYTES:
+                raise HTTPException(413, "Файл слишком большой (лимит 10 МБ)")
+        except ValueError:
+            pass
+    raw = await request.body()
+    if len(raw) > MAX_IMPORT_BYTES:
+        raise HTTPException(413, "Файл слишком большой (лимит 10 МБ)")
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(400, "Нужен корректный JSON-файл со ссылками") from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Внутри JSON должен быть объект ({...})")
+    if "urls" not in body and "items" not in body:
+        raise HTTPException(400, "В JSON нет поля urls или items")
+    if "urls" in body and not isinstance(body["urls"], dict):
+        raise HTTPException(400, "Поле urls должно быть объектом")
+    if "refs" in body and not isinstance(body["refs"], dict):
+        raise HTTPException(400, "Поле refs должно быть объектом")
+    if "sections" in body and not isinstance(body["sections"], dict):
+        raise HTTPException(400, "Поле sections должно быть объектом")
+    if "items" in body and not isinstance(body["items"], list):
+        raise HTTPException(400, "Поле items должно быть списком")
+    store, folder = _store()
+    try:
+        result = recovery.import_urls(store, folder, body)
+    finally:
+        store.close()
+    queued = int(result.get("queued", 0))
+    rejected = int(result.get("rejected", 0))
+    if queued:
+        msg = f"В очередь добавлено ссылок: {queued}."
+        if rejected:
+            msg += f" Пропущено: {rejected}."
+        msg += " Нажмите «Сохранить ещё раз», чтобы скачать их."
+    elif rejected:
+        msg = f"Ссылки не приняты ({rejected}): проверьте адреса и пути."
+    else:
+        msg = "Новых ссылок в файле не нашлось."
+    return _resp(True, msg, **result)
+
+
 @router.get("/archive/{rel_path:path}")
 def archive_file(rel_path: str = "index.html"):
     """Страницы и файлы готового архива — чтобы смотреть его прямо отсюда и открывать
@@ -282,8 +369,12 @@ def archive_file(rel_path: str = "index.html"):
     target = (folder / (rel_path or "index.html")).resolve()
     if target.is_dir():
         target = target / "index.html"
-    # База и её служебные файлы (-wal, -shm) — не страницы архива: в них все сообщения целиком
-    if folder not in target.parents or target.name.startswith(DB_NAME) or not os.path.isfile(long_path(str(target))):
+    # База, её служебные файлы (-wal, -shm) и недокачанные .part/.tmp — не файлы архива
+    name_low = target.name.lower()
+    if (folder not in target.parents
+            or name_low.startswith(DB_NAME.lower())
+            or target.suffix.lower() in (".part", ".tmp")
+            or not os.path.isfile(long_path(str(target)))):
         raise HTTPException(404, "Такого файла в архиве нет")
     rel = target.relative_to(folder).as_posix()
     if is_program_page(rel) or target.suffix.lower() in INLINE_TYPES:
@@ -340,7 +431,7 @@ def code_fingerprints() -> list[dict]:
             if p.is_file() and p.suffix in (".py", ".js", ".css", ".html") and "__pycache__" not in p.parts:
                 out.append({"path": p.relative_to(root).as_posix(),
                             "sha256": hashlib.sha256(p.read_bytes()).hexdigest()})
-    for name in ("webui.py", "webui.bat", "webui.sh", "pyproject.toml", "uv.lock"):
+    for name in ("webui.py", "webui.bat", "webui.sh", "webui.command", "pyproject.toml", "uv.lock"):
         p = root / name
         if p.exists():
             out.append({"path": name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()})

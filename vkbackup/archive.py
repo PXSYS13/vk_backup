@@ -19,8 +19,53 @@ class NotAnArchive(ValueError):
     """По этому пути нет архива данных ВК."""
 
 
-# Файл, по которому архив ВК узнаётся: главная страница архива и список переписок
-_MARKERS = ("index.html", "messages/index-messages.html")
+# Файлы, по которым архив ВК узнаётся: сначала характерные страницы ВК, в крайнем случае — index.html
+_VK_MARKERS = (
+    "messages/index-messages.html",
+    "profile/page-info.html",
+    "photos/photo-albums.html",
+    "wall/wall0.html",
+    "wall/wall.html",
+    "video/video-albums.html",
+    "profile/friends0.html",
+    "profile/friends.html",
+    "profile/documents.html",
+)
+_MARKERS = (*_VK_MARKERS, "index.html")
+
+
+def _clean_zip_names(raw_names: list[str]) -> list[str]:
+    """Убирает каталоги и служебные файлы macOS (__MACOSX, ._*) и приводит слеши к «/»."""
+    out: list[str] = []
+    for raw in raw_names:
+        norm = raw.replace("\\", "/")
+        if norm.endswith("/"):
+            continue
+        parts = norm.split("/")
+        if "__MACOSX" in parts or parts[-1].startswith("._"):
+            continue
+        out.append(norm)
+    return out
+
+
+def _detect_zip_prefix(names: list[str], markers: tuple[str, ...]) -> tuple[str, bool]:
+    """Ищет корень архива внутри ZIP: сначала специфичные маркеры ВК, выбирая самый мелкий путь."""
+    for marker in markers:
+        hits = [n[:-len(marker)] for n in names if n == marker or n.endswith("/" + marker)]
+        if hits:
+            return min(hits, key=len), True
+    return "", False
+
+
+def is_vk_archive_zip(path: Path) -> bool:
+    """Быстрая проверка ZIP-файла для поиска архивов в «Загрузках» (поддерживает и неполные архивы без сообщений)."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = _clean_zip_names(z.namelist())
+    except (OSError, zipfile.BadZipFile):
+        return False
+    _, ok = _detect_zip_prefix(names, _VK_MARKERS)
+    return ok
 
 
 class Archive:
@@ -35,31 +80,42 @@ class Archive:
                 self._zip = zipfile.ZipFile(path)
             except zipfile.BadZipFile:
                 raise NotAnArchive("Это не ZIP-архив. Укажите файл, который прислал ВК, или папку, куда его распаковали.") from None
-            names = [n for n in self._zip.namelist() if not n.endswith("/")]
+            raw_map = {}
+            for raw in self._zip.namelist():
+                norm = raw.replace("\\", "/")
+                if norm.endswith("/"):
+                    continue
+                parts = norm.split("/")
+                if "__MACOSX" in parts or parts[-1].startswith("._"):
+                    continue
+                raw_map[norm] = raw
+            self._prefix, _ = _detect_zip_prefix(list(raw_map), _MARKERS)
             self._names = {}
-            # Архив мог быть упакован с папкой верхнего уровня: «Archive/index.html»
-            for marker in _MARKERS:
-                hit = next((n for n in names if n == marker or n.endswith("/" + marker)), None)
-                if hit:
-                    self._prefix = hit[: -len(marker)]
-                    break
-            for n in names:
-                if n.startswith(self._prefix):
-                    self._names[n[len(self._prefix):]] = n
+            for norm, raw in raw_map.items():
+                if norm.startswith(self._prefix):
+                    self._names[norm[len(self._prefix):]] = raw
         elif path.is_dir():
             root = path
             if not any((root / m).exists() for m in _MARKERS):
-                inner = [d for d in root.iterdir() if d.is_dir() and any((d / m).exists() for m in _MARKERS)]
+                inner = [d for d in root.iterdir()
+                         if d.is_dir() and d.name != "__MACOSX" and any((d / m).exists() for m in _MARKERS)]
                 if len(inner) == 1:
                     root = inner[0]
             self._root = root
-            self._names = {p.relative_to(root).as_posix(): p.relative_to(root).as_posix()
-                           for p in root.rglob("*.html")}
+            self._names = {}
+            for p in root.rglob("*"):
+                if not p.is_file():
+                    continue
+                rel = p.relative_to(root).as_posix()
+                parts = rel.split("/")
+                if "__MACOSX" in parts or parts[-1].startswith("._"):
+                    continue
+                self._names[rel] = rel
         else:
             raise NotAnArchive("По этому пути ничего нет. Проверьте, где лежит архив.")
         if not any(m in self._names for m in _MARKERS):
             self.close()
-            raise NotAnArchive("Это не архив данных ВКонтакте: в нём нет index.html и папки messages.")
+            raise NotAnArchive("Это не архив данных ВКонтакте: в нём нет index.html и папок архива.")
 
     def close(self) -> None:
         if self._zip is not None:
@@ -80,22 +136,25 @@ class Archive:
     def exists(self, name: str) -> bool:
         return name in self._names
 
-    def read(self, name: str) -> str:
-        """Текст страницы. Путь — только из names(): «..» и абсолютные пути не пройдут."""
+    def read_bytes(self, name: str) -> bytes:
+        """Сырые байты файла архива. Путь — только из names(): «..» и абсолютные пути не пройдут."""
         name = posixpath.normpath(name)
         if name not in self._names:
             raise FileNotFoundError(name)
         if self._zip is not None:
-            data = self._zip.read(self._names[name])
-        else:
-            data = (self._root / self._names[name]).read_bytes()
-        return decode(data)
+            return self._zip.read(self._names[name])
+        return (self._root / self._names[name]).read_bytes()
+
+    def read(self, name: str) -> str:
+        """Текст страницы. Путь — только из names(): «..» и абсолютные пути не пройдут."""
+        return decode(self.read_bytes(name))
 
     def owner_id(self) -> int | None:
         """Чей это архив: id из служебной метки jd на страницах ВК (base64 JSON с user_id)."""
-        for name in ("index.html", "messages/index-messages.html"):
+        for name in ("index.html", "messages/index-messages.html", "profile/page-info.html"):
             if self.exists(name):
-                m = re.search(r'<meta name="jd" content="([A-Za-z0-9+/=_-]+)"', self.read(name))
+                m = re.search(r"""<meta\s+name=['"]jd['"]\s+content=['"]([A-Za-z0-9+/=_-]+)['"]""",
+                              self.read(name))
                 if m:
                     try:
                         raw = m.group(1)

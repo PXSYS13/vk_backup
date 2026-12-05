@@ -57,9 +57,14 @@ def test_program_folder_is_refused(client, archive_zip):
 
 
 def test_find_archives_in_downloads(client, archive_zip, tmp_path):
+    import zipfile
+    import fake_archive
     (tmp_path / "Downloads" / "other.zip").write_bytes(b"not a zip")
+    partial = tmp_path / "Downloads" / "photos_only.zip"
+    with zipfile.ZipFile(partial, "w") as z:
+        z.writestr("photos/photo-albums.html", fake_archive.files()["photos/photo-albums.html"].encode("cp1251"))
     r = client.get("/api/find-archives")
-    assert [a["path"] for a in r.json()["archives"]] == [str(archive_zip)]
+    assert set(a["path"] for a in r.json()["archives"]) == {str(archive_zip), str(partial)}
 
 
 def test_start_offline_and_result(client, archive_zip, tmp_path):

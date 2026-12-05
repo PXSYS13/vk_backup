@@ -12,6 +12,7 @@ import os
 import re
 import sys
 from collections.abc import Iterator
+from pathlib import Path
 
 IS_WINDOWS = sys.platform.startswith("win")
 
@@ -56,9 +57,10 @@ def safe_name(name: str, limit: int = MAX_NAME) -> str:
         out = "_" + out
     if len(out) > limit:
         stem, ext = os.path.splitext(out)
-        if len(ext) > 10:
+        if len(ext) > 10 or len(ext) + 8 >= limit:
             stem, ext = out, ""
-        out = stem[: limit - len(ext) - 7].rstrip(" .") + "_" + short_hash(name) + ext
+        keep = max(1, limit - len(ext) - 7)
+        out = stem[:keep].rstrip(" .") + "_" + short_hash(name) + ext
     return out
 
 
@@ -79,15 +81,34 @@ def inside(root: str, path: str) -> bool:
 
 
 def long_path(path: str) -> str:
-    r"""На Windows — префикс \\?\ для путей длиннее 240 знаков; на остальных — как есть."""
+    r"""На Windows — префикс \\?\ для путей длиннее 230 знаков (с запасом под .tmp/.part);
+    на остальных — как есть."""
     if not IS_WINDOWS:
         return path
+    if path.startswith("\\\\?\\"):
+        return path
     p = os.path.abspath(path)
-    if len(p) < 240 or p.startswith("\\\\?\\"):
+    if len(p) < 230:
         return p
     if p.startswith("\\\\"):
         return "\\\\?\\UNC\\" + p[2:]
     return "\\\\?\\" + p
+
+
+def write_text_atomic(path: Path, text: str, *, encoding: str = "utf-8",
+                      newline: str | None = None) -> None:
+    """Атомарная запись текста с поддержкой длинных путей Windows: .tmp → os.replace."""
+    target = Path(long_path(str(path)))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(long_path(str(path.with_name(path.name + ".tmp"))))
+    try:
+        with open(tmp, "w", encoding=encoding, newline=newline) as f:
+            f.write(text)
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 @contextlib.contextmanager

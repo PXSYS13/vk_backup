@@ -15,7 +15,7 @@ from pathlib import Path
 from vkbackup import firewall, media
 from vkbackup.store import DB_NAME, RUNS_KEY, Store
 
-__all__ = ["RUNS_KEY", "build", "classify", "counts", "failure_reasons"]
+__all__ = ["RUNS_KEY", "build", "classify", "counts", "failure_reasons", "waiting_reasons"]
 
 # Ссылки на файлы в архиве ВК подписаны и со временем перестают открываться. Точного срока ВК
 # не называет; за неделю после выгрузки они ещё работали — дальше честнее предупредить
@@ -39,6 +39,7 @@ REASONS = {
     "other": ("Другая ошибка", "Текст ошибки — в списке файлов на главной."),
 }
 _STATUS = re.compile(r"ответил (\d{3})")
+_GONE_STATUS = frozenset({403, 404, 410})
 _NETWORK = ("нет связи", "обрыв", "не целиком")
 
 
@@ -46,24 +47,36 @@ def classify(error: str | None) -> str:
     """Текст ошибки скачивания → понятная причина: gone, server, network, lock, path, other."""
     text = error or ""
     if m := _STATUS.search(text):
-        return "gone" if int(m.group(1)) in media.GONE else "server"
+        return "gone" if int(m.group(1)) in (_GONE_STATUS | media.GONE) else "server"
     if any(word in text for word in _NETWORK):
         return "network"
     if text.startswith("замок"):
         return "lock"
     if "вне папки" in text or "занято страницей" in text:
         return "path"
+    low = text.lower()
+    if "429" in low or "html" in low or "страниц" in low:
+        return "server"
     return "other"
 
 
-def failure_reasons(store: Store) -> list[dict]:
-    """Почему файлы не скачались — по причинам, самые частые первыми."""
+def _group_reasons(rows) -> list[dict]:
     counted: dict[str, int] = {}
-    for error, n in store.failed_errors():
+    for error, n in rows:
         code = classify(error)
         counted[code] = counted.get(code, 0) + n
     return [{"code": code, "count": n, "title": REASONS[code][0], "hint": REASONS[code][1]}
             for code, n in sorted(counted.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+def failure_reasons(store: Store) -> list[dict]:
+    """Почему файлы не скачались — по причинам, самые частые первыми."""
+    return _group_reasons(store.failed_errors())
+
+
+def waiting_reasons(store: Store) -> list[dict]:
+    """Почему файлы ждут серверов ВК — по причинам, самые частые первыми."""
+    return _group_reasons(store.waiting_errors(media.MAX_TRIES))
 
 
 def counts(store: Store) -> dict[str, int]:
@@ -93,7 +106,7 @@ def pages_check(folder: Path, last_run: dict | None, imported: bool) -> dict:
         return _check("pages", False, title,
                       "Нажмите «Сохранить» на главной: программа разберёт архив ВК и соберёт страницы.")
     state = (last_run or {}).get("state")
-    if state in ("stopped", "running") or (state is None and not imported):
+    if state in ("stopped", "running", "stopping") or (state is None and not imported):
         return _check("pages", False, title,
                       "Последний бэкап не дошёл до конца: в страницах не всё. Нажмите «Продолжить» на главной.")
     if state == "error":
@@ -216,15 +229,25 @@ def build(archive: Path | None, folder: Path, download: bool, now: float | None 
     now = time.time() if now is None else now
     db = folder / DB_NAME
     ready = db.exists()
-    content, stats, reasons, runs, imported_at = None, {}, [], [], None
+    content, stats, reasons, waiting_r, runs, imported_at = None, {}, [], [], [], None
+    skipped_hosts: dict[str, int] = {}
+    extra_folders: list[str] = []
     if ready:
         store = Store(db)
         try:
             content = counts(store)
             stats = store.media_stats(media.MAX_TRIES)
             reasons = failure_reasons(store)
+            waiting_r = waiting_reasons(store)
             runs = store.runs()
             imported_at = store.get_progress("imported_at")
+            raw_skipped = store.get_progress("skipped_hosts", {})
+            if isinstance(raw_skipped, dict):
+                skipped_hosts = {str(k): int(v) for k, v in raw_skipped.items()
+                                 if isinstance(k, str) and isinstance(v, int) and v > 0}
+            raw_extra = store.get_progress("extra_folders", [])
+            if isinstance(raw_extra, list):
+                extra_folders = [str(x) for x in raw_extra if isinstance(x, str) and x]
         finally:
             store.close()
     archive_info = _archive(archive, now)
@@ -237,6 +260,9 @@ def build(archive: Path | None, folder: Path, download: bool, now: float | None 
         "content": content,
         "media": stats,
         "reasons": reasons,
+        "waiting_reasons": waiting_r,
+        "skipped_hosts": skipped_hosts,
+        "extra_folders": extra_folders,
         "runs": runs,
         "imported_at": imported_at,
         "archive": archive_info,

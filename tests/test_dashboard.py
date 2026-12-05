@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import webui
+from vkbackup import media
 from vkbackup.backup import Backup
 from vkbackup.store import DB_NAME, Store
 from webapp import api, dashboard, ports
@@ -34,6 +35,9 @@ def _ready(client, archive_zip, tmp_path, download=False):
     ("sun9-11.userapi.com: обрыв при скачивании (ConnectionResetError)", "network"),
     ("sun9-11.userapi.com прислал файл не целиком", "network"),
     ("sun9-11.userapi.com ответил 504", "server"),
+    ("sun9-11.userapi.com ответил 429", "server"),
+    ("sun9-11.userapi.com прислал HTML вместо файла", "server"),
+    ("sun9-11.userapi.com прислал страницу вместо файла", "server"),
     ("замок: evil.example не в белом списке", "lock"),
     ("путь вне папки архива", "path"),
     ("имя занято страницей архива", "path"),
@@ -62,6 +66,7 @@ def test_dashboard_before_any_backup(client):
     data = client.get("/api/dashboard").json()
     assert data["ready"] is False
     assert data["content"] is None and data["runs"] == [] and data["reasons"] == []
+    assert data["waiting_reasons"] == [] and data["skipped_hosts"] == {} and data["extra_folders"] == []
     assert data["archive"]["exists"] is False
     assert data["network"]["installed"] is True
     checks = {c["key"]: c for c in data["checks"]}
@@ -225,3 +230,46 @@ def test_stop_after_the_end_does_not_stick_in_stopping():
     b._thread = type("Alive", (), {"is_alive": lambda self: True})()  # поток ещё дописывает историю
     b.stop()
     assert b.status.state == "done"
+
+
+def test_waiting_reasons_and_archive_diagnostics(client, archive_zip, tmp_path):
+    out = _ready(client, archive_zip, tmp_path)
+    store = Store(out / DB_NAME)
+    try:
+        cases = [
+            ("photos/w1.jpg", "sun9-1.userapi.com ответил 429"),
+            ("photos/w2.jpg", "sun9-1.userapi.com ответил 504"),
+            ("photos/w3.jpg", "нет связи с sun9-1.userapi.com: TimeoutError"),
+        ]
+        for path, err in cases:
+            store.add_media(path, f"https://sun9-1.userapi.com/{path}", "photos")
+            for _ in range(media.MAX_TRIES):
+                store.media_failed(path, err, final=False)
+        store.set_progress("skipped_hosts", {"legacy.vk.me": 3, "other.example": 1})
+        store.set_progress("extra_folders", ["stories", "faves"])
+        wr = dashboard.waiting_reasons(store)
+    finally:
+        store.close()
+    assert [(r["code"], r["count"]) for r in wr] == [("server", 2), ("network", 1)]
+    data = client.get("/api/dashboard").json()
+    assert [(r["code"], r["count"]) for r in data["waiting_reasons"]] == [("server", 2), ("network", 1)]
+    assert data["skipped_hosts"] == {"legacy.vk.me": 3, "other.example": 1}
+    assert data["extra_folders"] == ["stories", "faves"]
+    status_res = client.get("/api/status").json()["result"]
+    assert len(status_res["waiting_sample"]) == 3
+    assert {item["path"] for item in status_res["waiting_sample"]} == {
+        "photos/w1.jpg", "photos/w2.jpg", "photos/w3.jpg",
+    }
+
+
+def test_broken_diagnostics_progress_does_not_break_dashboard(client, archive_zip, tmp_path):
+    out = _ready(client, archive_zip, tmp_path)
+    store = Store(out / DB_NAME)
+    try:
+        store.set_progress("skipped_hosts", ["not-a-dict"])
+        store.set_progress("extra_folders", {"not": "a-list"})
+    finally:
+        store.close()
+    data = client.get("/api/dashboard").json()
+    assert data["skipped_hosts"] == {}
+    assert data["extra_folders"] == []

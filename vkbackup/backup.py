@@ -82,43 +82,57 @@ class Backup:
 
     def stop(self) -> None:
         # Только идущий бэкап: закончившийся ещё дописывает историю, и «Останавливаю» на нём бы застряло
-        if self.running() and self.status.state == "running":
+        with self._lock:
+            if not (self.running() and self.status.state == "running"):
+                return
             self.status.state = "stopping"
             self.status.text = "Останавливаю: дописываю текущее…"
             self._cancel.set()
             self._retry_now.set()
-            if self.downloader:
-                self.downloader.abort()
+            dl = self.downloader
+        if dl is not None:
+            dl.abort()
 
     def retry_now(self) -> bool:
         """«Попробовать сейчас»: не ждать следующего круга повтора."""
-        if self.running() and self.status.step == "waiting":
-            self._retry_now.set()
-            return True
-        return False
+        with self._lock:
+            if self.running() and self.status.step == "waiting":
+                self._retry_now.set()
+                return True
+            return False
 
     def wait(self, timeout: float | None = None) -> None:
-        if self._thread is not None:
-            self._thread.join(timeout)
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
 
     def snapshot(self) -> dict:
-        data = asdict(self.status)
-        dl = self.downloader
+        with self._lock:
+            data = asdict(self.status)
+            dl = self.downloader
         if dl is not None:
-            data["downloaded_now"] = dl.done_count
-            data["bytes_now"] = dl.bytes
+            done_now, bytes_now = dl.counters()
+            data["downloaded_now"] = done_now
+            data["bytes_now"] = bytes_now
         return data
 
+    def _set_status(self, **fields: object) -> None:
+        with self._lock:
+            for k, v in fields.items():
+                setattr(self.status, k, v)
+
     def _report(self, step: str, done: int, total: int | None, text: str) -> None:
-        self.status.done, self.status.total, self.status.text = done, total, text
+        self._set_status(done=done, total=total, text=text)
 
     def _download(self, store: Store, root: Path, label: str) -> int:
-        """Один проход по очереди файлов. Возвращает, сколько скачалось."""
-        self.status.step = "download"
-        self.downloader = media.Downloader(store, root)
-        self.downloader.start()
-        self.downloader.finish()
-        while self.downloader.alive():
+        """Один проход по очереди файлов. Возвращает, сколько файлов закрыто (скачано или уже было на диске)."""
+        dl = media.Downloader(store, root)
+        with self._lock:
+            self.status.step = "download"
+            self.downloader = dl
+        dl.start()
+        dl.finish()
+        while dl.alive():
             if self._cancel.is_set():
                 raise importer.Cancelled()
             stats = store.media_stats(media.MAX_TRIES)
@@ -126,39 +140,42 @@ class Backup:
             total = sum(s["pending"] + s["waiting"] + s["done"] + s["failed"] for s in stats.values())
             self._report("download", total - left, total, f"{label}: осталось {left}")
             time.sleep(0.5)
-        if self.downloader.disk_error:
-            raise media.DiskProblem(self.downloader.disk_error)
-        return self.downloader.done_count
+        if dl.disk_error:
+            raise media.DiskProblem(dl.disk_error)
+        return dl.total_completed()
 
     def _wait_for_vk(self, store: Store, root: Path, remember: Callable[[], None]) -> None:
         """Файлы, которые ВК не отдал из-за сбоя, — снова и снова, пока не скачаются или не нажмут «Остановить»."""
-        st = self.status
         while waiting := store.waiting_media(media.MAX_TRIES):
-            st.step = "waiting"
-            st.next_retry = time.time() + RETRY_EVERY
-            st.done, st.total = 0, None
-            st.text = (f"{plural(waiting, 'файл ждёт', 'файла ждут', 'файлов ждут')} серверов ВК — "
-                       f"следующая попытка в {time.strftime('%H:%M', time.localtime(st.next_retry))}")
+            next_retry = time.time() + RETRY_EVERY
+            self._set_status(
+                step="waiting",
+                next_retry=next_retry,
+                done=0,
+                total=None,
+                text=(f"{plural(waiting, 'файл ждёт', 'файла ждут', 'файлов ждут')} серверов ВК — "
+                      f"следующая попытка в {time.strftime('%H:%M', time.localtime(next_retry))}"),
+            )
             self._retry_now.clear()
-            while not self._retry_now.is_set() and time.time() < st.next_retry:
+            while not self._retry_now.is_set() and time.time() < next_retry:
                 self._retry_now.wait(1)
             if self._cancel.is_set():
                 raise importer.Cancelled()
-            st.next_retry = None
+            self._set_status(next_retry=None)
             tried = store.requeue_waiting(media.MAX_TRIES)
             got = self._download(store, root, f"Повтор: пробую {plural(tried, 'файл', 'файла', 'файлов')}, ждавших ВК")
-            st.rounds = (st.rounds + [{"time": time.time(), "tried": tried, "got": got}])[-5:]
+            with self._lock:
+                self.status.rounds = (self.status.rounds + [{"time": time.time(), "tried": tried, "got": got}])[-5:]
             log.info("повтор: из %s файлов, ждавших ВК, скачано %s", tried, got)
             remember()  # закроют программу посреди ожидания — в истории останется скачанное
             if got:
-                st.step = "render"
-                self._report("render", 0, None, "Добавляю докачанное в страницы архива…")
+                self._set_status(step="render", done=0, total=None, text="Добавляю докачанное в страницы архива…")
                 render_archive(store, root)
 
     def _run(self, archive_path: Path, root: Path, sections: tuple[str, ...], download: bool) -> None:
-        st = self.status
         store = None
         before = (0, 0)
+        needs_render = False
         try:
             if download and not firewall.installed():
                 raise RuntimeError("сетевой замок должен стоять до любого запроса в сеть")
@@ -167,50 +184,66 @@ class Backup:
             before = _downloaded(store)
 
             def remember() -> None:
-                _record_run(store, st, sections, download, before)
+                with self._lock:
+                    snap = asdict(self.status)
+                _record_run(store, snap, sections, download, before)
 
             remember()  # в истории сразу: «идёт» — и останется, если программу закроют на ходу
             with keep_awake():
                 with Archive(archive_path) as archive:
-                    st.step = "import"
+                    self._set_status(step="import")
+                    needs_render = True
                     ctx = importer.Ctx(archive=archive, store=store, sections=sections, download=download,
                                        cancel=self._cancel, report=lambda *a: self._report("import", *a[1:]))
-                    st.counts = importer.import_archive(ctx)
+                    counts = importer.import_archive(ctx)
+                    self._set_status(counts=counts)
                 if download:
                     store.requeue_waiting(media.MAX_TRIES)  # новый запуск — новые попытки
                     self._download(store, root, "Скачиваю файлы по ссылкам из архива")
-                st.step = "render"
-                self._report("render", 0, None, "Собираю страницы архива…")
+                self._set_status(step="render", done=0, total=None, text="Собираю страницы архива…")
                 render_archive(store, root)
+                needs_render = False
                 if download:
+                    remember()  # фиксируем уже скачанное до входа в длинное ожидание ВК
                     self._wait_for_vk(store, root, remember)
-            st.state = "done"
-            st.next_retry = None
-            st.text = "Готово: архив собран"
+            self._set_status(state="done", next_retry=None, text="Готово: архив собран")
         except importer.Cancelled:
-            st.state = "stopped"
-            st.text = "Остановлено. Нажмите «Продолжить» — уже скачанное второй раз не качается."
+            self._set_status(
+                state="stopped",
+                next_retry=None,
+                text="Остановлено. Нажмите «Продолжить» — уже скачанное второй раз не качается.",
+            )
         except NotAnArchive as e:
-            st.state, st.problem, st.problem_text = "error", "archive", str(e)
+            self._set_status(state="error", problem="archive", problem_text=str(e), next_retry=None)
         except media.DiskProblem as e:
-            st.state, st.problem, st.problem_text = "error", "disk", str(e)
+            self._set_status(state="error", problem="disk", problem_text=str(e), next_retry=None)
         except Exception as e:  # noqa: BLE001 — показать человеку, а не уронить программу
             log.exception("бэкап упал")
-            st.state, st.problem = "error", "error"
-            st.problem_text = f"Непредвиденная ошибка: {type(e).__name__}: {e}"
+            self._set_status(
+                state="error",
+                problem="error",
+                problem_text=f"Непредвиденная ошибка: {type(e).__name__}: {e}",
+                next_retry=None,
+            )
         finally:
-            if self.downloader:
-                self.downloader.abort()
-                self.downloader.join(10)
-            st.finished_at = time.time()
+            with self._lock:
+                dl = self.downloader
+            if dl is not None:
+                dl.abort()
+                dl.join(10)
+            self._set_status(finished_at=time.time())
             if store is not None:
                 try:
-                    if st.state != "done" and store.count("profile"):
+                    with self._lock:
+                        state = self.status.state
+                    if state != "done" and needs_render and store.count("profile"):
                         render_archive(store, root)  # что успели — уже можно посмотреть
                 except Exception:  # noqa: BLE001
                     log.exception("страницы архива не собрались")
                 try:
-                    _record_run(store, st, sections, download, before)
+                    with self._lock:
+                        snap = asdict(self.status)
+                    _record_run(store, snap, sections, download, before)
                 except Exception:  # noqa: BLE001 — история запусков не важнее самого архива
                     log.exception("запуск не записался в историю")
                 store.close()
@@ -222,15 +255,15 @@ def _downloaded(store: Store) -> tuple[int, int]:
     return sum(s["done"] for s in stats), sum(s["bytes"] for s in stats)
 
 
-def _record_run(store: Store, st: Status, sections: tuple[str, ...], download: bool,
+def _record_run(store: Store, st: dict, sections: tuple[str, ...], download: bool,
                 before: tuple[int, int]) -> None:
     """Запуск — в историю для «Панели»: когда, сколько длился, чем кончился, что добавил."""
     files, size = _downloaded(store)
     store.save_run({
-        "started_at": st.started_at,
-        "finished_at": st.finished_at,
-        "state": st.state,
-        "problem_text": st.problem_text[:300],
+        "started_at": st["started_at"],
+        "finished_at": st["finished_at"],
+        "state": st["state"],
+        "problem_text": str(st.get("problem_text") or "")[:300],
         "sections": list(sections),
         "download": download,
         "files": max(0, files - before[0]),

@@ -110,16 +110,47 @@ function filesCard(d) {
 }
 
 function reasonsCard(d) {
-  const list = d.reasons.map((r) => `<li data-code="${esc(r.code)}"><b class="r-num">${num(r.count)}</b>
+  const renderList = (items) => (items || []).map((r) => `<li data-code="${esc(r.code)}"><b class="r-num">${num(r.count)}</b>
     <div class="min0"><b>${esc(r.title)}</b><div class="tiny">${esc(r.hint)}</div></div></li>`).join('');
+  const busy = isBusy(state.job) ? 'disabled' : '';
+  const list = renderList(d.reasons);
   const body = list ? `<ul class="reasons">${list}</ul><div class="row mt-12">
-      <button class="btn small" data-act="retry" ${isBusy(state.job) ? 'disabled' : ''}>${icon('refresh')}Попробовать ещё раз</button>
+      <button class="btn small" data-act="retry" ${busy}>${icon('refresh')}Попробовать ещё раз</button>
       <span class="tiny">Файлы вернутся в очередь; нажмите «Сохранить ещё раз», чтобы скачать их.</span></div>`
     : `<p class="muted">Все файлы, которые программа уже пробовала, скачались.</p>`;
-  const waiting = mediaTotals(d).waiting;
-  const note = waiting ? `<p class="tiny mt-12">Ещё ${plural(waiting, 'файл ждёт', 'файла ждут', 'файлов ждут')} серверов ВК: они не потеряны,
-    программа пробует их снова каждые 10 минут, пока открыта.</p>` : '';
-  return `<div class="card" id="dash-reasons"><h2>Почему файлы не скачались</h2>${body}${note}</div>`;
+  const totals = mediaTotals(d);
+  const waiting = totals.waiting;
+  const waitReasons = d.waiting_reasons || [];
+  const waitList = renderList(waitReasons);
+  const waitTotal = waiting || waitReasons.reduce((acc, r) => acc + (r.count || 0), 0);
+  const note = waitTotal ? `<div class="mt-12" id="dash-waiting-reasons">
+    <p class="tiny">Ещё ${plural(waitTotal, 'файл ждёт', 'файла ждут', 'файлов ждут')} серверов ВК: они не потеряны,
+      программа пробует их снова каждые 10 минут, пока открыта.</p>
+    ${waitList ? `<ul class="reasons">${waitList}</ul>` : ''}</div>` : '';
+  const skipped = Object.entries(d.skipped_hosts || {}).sort((a, b) => b[1] - a[1]);
+  const extra = d.extra_folders || [];
+  let diag = '';
+  if (skipped.length || extra.length) {
+    const parts = [];
+    if (skipped.length) {
+      const hosts = skipped.map(([h, n]) => `<code>${esc(h)}</code> (${num(n)})`).join(', ');
+      parts.push(`<p class="tiny">Пропущены адреса вне белого списка замка: ${hosts}.</p>`);
+    }
+    if (extra.length) {
+      const dirs = extra.map((name) => `<code>${esc(name)}</code>`).join(', ');
+      parts.push(`<p class="tiny">В архиве нашлись разделы, которые программа пока не разбирает: ${dirs}.</p>`);
+    }
+    diag = `<div class="banner mt-12" id="dash-diag"><span class="b-icon">${icon('alert')}</span>
+      <div class="min0"><h3>Замечания по архиву</h3>${parts.join('')}</div></div>`;
+  }
+  const hasLinkOnly = Boolean(d.content && (d.content.docs > 0 || d.content.posts > 0 || d.content.videos > 0));
+  const recoveryRow = (totals.failed > 0 || waitTotal > 0 || hasLinkOnly || skipped.length > 0)
+    ? `<div class="row mt-12" id="dash-recovery">
+        <a class="btn small" href="/api/export-recovery-manifest" download="recovery-manifest.json">${icon('file')}Экспорт списка для восстановления</a>
+        <button type="button" class="btn small" data-act="import-urls" ${busy}>${icon('refresh')}Загрузить свежие ссылки</button>
+        <span class="tiny">Офлайн-восстановление: сохраните список, обновите ссылки в браузере и загрузите JSON обратно.</span></div>`
+    : '';
+  return `<div class="card" id="dash-reasons"><h2>Почему файлы не скачались</h2>${body}${note}${diag}${recoveryRow}</div>`;
 }
 
 function archiveCard(d) {
@@ -213,5 +244,38 @@ function renderDashboard() {
     <div class="dash-2">${runsCard(dash)}${networkCard(dash)}</div></div>`;
 }
 
+let activeImportInput = null;
+
+async function handleImportUrlsFile(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  let payload;
+  try {
+    payload = JSON.parse(await file.text());
+  } catch (e) {
+    toast('Не получилось прочитать JSON-файл со ссылками', 'err');
+    return;
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    toast('Внутри JSON должен быть объект со ссылками', 'err');
+    return;
+  }
+  await act('/api/import-urls', payload);
+}
+
 onAct('dash-refresh', () => loadDashboard(true));
 onAct('render', () => act('/api/render', {}));
+onAct('import-urls', () => {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.json,application/json';
+  activeImportInput = input;
+  input.addEventListener('change', () => {
+    if (activeImportInput === input) activeImportInput = null;
+    handleImportUrlsFile(input);
+  }, {once: true});
+  input.addEventListener('cancel', () => {
+    if (activeImportInput === input) activeImportInput = null;
+  }, {once: true});
+  input.click();
+});

@@ -33,10 +33,17 @@ from pathlib import Path
 # Имя пропускается, если оно совпадает с доменом или кончается на «.домен».
 # vk.com и vk.ru здесь нет намеренно: на этих адресах — вход в аккаунт и API.
 ALLOWED_DOMAINS = (
-    "userapi.com",     # фото (sun9-….userapi.com), голосовые и документы (psv4.userapi.com)
-    "vkuserphoto.ru",  # фото на новых серверах ВК
-    "okcdn.ru",        # обложки видео (iv.okcdn.ru)
+    "userapi.com",      # фото (sun9-….userapi.com), голосовые и документы (psv4.userapi.com)
+    "vkuserphoto.ru",   # фото на новых серверах ВК
+    "vkuserphoto.com",  # фото на альтернативных серверах ВК
+    "okcdn.ru",         # обложки видео (iv.okcdn.ru)
+    "mycdn.me",         # обложки и медиа видео ВК/ОК (i.mycdn.me)
+    "vkuseraudio.net",  # голосовые сообщения и аудио-вложения (psv4.vkuseraudio.net)
+    "vkuservideo.net",  # медиафайлы и обложки видео ВК
+    "vkusercdn.net",    # статические файлы на CDN ВК
 )
+
+CONNECT_TIMEOUT = 10
 
 _LOCAL_NAMES = {"localhost", "localhost.localdomain"}
 
@@ -46,6 +53,7 @@ class BlockedConnection(PermissionError):
 
 
 _lock = threading.Lock()
+_journal_lock = threading.Lock()
 _installed = False
 _log_file: Path | None = None
 # Адреса, которые замок сам получил для разрешённых имён: только с ними можно соединиться
@@ -54,11 +62,18 @@ _resolved_ips: set[str] = set()
 allowed_counts: Counter[str] = Counter()
 blocked: list[dict] = []
 _seen_hosts: set[str] = set()
+# Серверы, на которых IPv6 не ответил за этот запуск: для них сначала пробуем IPv4
+_ipv6_failed_hosts: set[str] = set()
+_MAX_IPV6_CACHE = 1000
+
+
+def _normalize_host(host: str) -> str:
+    return host.strip().lower().rstrip(".")
 
 
 def host_allowed(host: str) -> bool:
     """Имя из белого списка: сам домен или его поддомен (не «evilvk.com», не «vk.com.evil.ru»)."""
-    host = host.strip().lower().rstrip(".")
+    host = _normalize_host(host)
     if not host:
         return False
     return any(host == d or host.endswith("." + d) for d in ALLOWED_DOMAINS)
@@ -85,14 +100,16 @@ def _is_local(value: object) -> bool:
 
 
 def _journal(kind: str, text: str) -> None:
-    if _log_file is None:
+    log_file = _log_file
+    if log_file is None:
         return
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {kind} | {text}\n"
-    try:
-        with open(_log_file, "a", encoding="utf-8") as f:
-            f.write(line)
-    except OSError:
-        pass
+    with _journal_lock:
+        try:
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(line)
+        except OSError:
+            pass
 
 
 def _block(what: str, target: object) -> None:
@@ -137,10 +154,13 @@ def _check_address(address: object) -> None:
 def _hook(event: str, args: tuple) -> None:
     if not event.startswith("socket."):
         return
-    if event == "socket.getaddrinfo":
-        _check_name(args[0])
-    elif event in ("socket.gethostbyname", "socket.gethostbyname_ex"):
-        _check_name(args[0])
+    if event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex",
+                 "socket.gethostbyaddr"):
+        if args:
+            _check_name(args[0])
+    elif event == "socket.getnameinfo":
+        if args:
+            _check_address(args[0])
     elif event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
         if len(args) >= 2:
             _check_address(args[1])
@@ -148,7 +168,7 @@ def _hook(event: str, args: tuple) -> None:
 
 def resolve(host: str, port: int) -> list[tuple]:
     """Адреса разрешённого имени. Только через эту функцию программа узнаёт, куда соединяться."""
-    host = host.strip().lower().rstrip(".")
+    host = _normalize_host(host)
     if not host_allowed(host):
         _block("имя не из белого списка", host)
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -166,18 +186,38 @@ def resolve(host: str, port: int) -> list[tuple]:
 
 
 def connect(host: str, port: int, timeout: float) -> socket.socket:
-    """TCP-соединение с разрешённым именем: адрес берём только из resolve()."""
+    """TCP-соединение с разрешённым именем: адрес берём только из resolve().
+
+    На установку соединения ставим короткий CONNECT_TIMEOUT, а полный timeout — уже на
+    открытый сокет (для чтения). Если IPv6 на этом сервере уже подводил, пробуем IPv4 первым.
+    """
+    norm = _normalize_host(host)
+    infos = resolve(norm, port)
+    with _lock:
+        prefer_v4 = norm in _ipv6_failed_hosts
+    if prefer_v4:
+        infos = sorted(infos, key=lambda info: 0 if info[0] == socket.AF_INET else 1)
+    conn_timeout = CONNECT_TIMEOUT if timeout is None else min(timeout, CONNECT_TIMEOUT)
     last: OSError | None = None
-    for family, type_, proto, _canon, sockaddr in resolve(host, port):
+    for family, type_, proto, _canon, sockaddr in infos:
         sock = socket.socket(family, type_, proto)
         try:
-            sock.settimeout(timeout)
+            sock.settimeout(conn_timeout)
             sock.connect(sockaddr)
+            sock.settimeout(timeout)
+            if family == socket.AF_INET6:
+                with _lock:
+                    _ipv6_failed_hosts.discard(norm)
             return sock
         except OSError as e:
             sock.close()
             if isinstance(e, BlockedConnection):
                 raise
+            if family == socket.AF_INET6:
+                with _lock:
+                    if len(_ipv6_failed_hosts) >= _MAX_IPV6_CACHE:
+                        _ipv6_failed_hosts.clear()
+                    _ipv6_failed_hosts.add(norm)
             last = e
     raise last or OSError(f"Не удалось соединиться с {host}")
 

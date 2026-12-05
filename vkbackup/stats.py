@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import time
 
+from vkbackup import media
 from vkbackup.render.messages import CHAT_OFFSET, PER_PAGE, page_name
 from vkbackup.store import Store
 
@@ -24,7 +25,8 @@ def _titles(store: Store) -> dict[int, dict]:
 
 def _registered(store: Store) -> str:
     me = store.get("profile", "me") or {}
-    return next((v for k, v in me.get("info") or [] if k.lower() == "дата регистрации" and v), "")
+    return next((v for k, v in me.get("info") or []
+                 if k.lower() in ("дата регистрации", "registration date") and v), "")
 
 
 def compute(store: Store) -> dict:
@@ -160,14 +162,17 @@ def on_this_day(store: Store, now: float | None = None, limit: int = 6) -> dict:
         hit["that_day"] = counts[y]
         messages.append(hit)
     photos = []
+    root = store.path.parent
     for (data,) in store.query(
             f"SELECT data FROM objects WHERE kind='photo' AND json_extract(data, '$.date') > 0 "
             f"AND strftime('%m-%d', CAST(json_extract(data, '$.date') AS INTEGER), {_LOCAL}) = ? "
             f"AND strftime('%Y', CAST(json_extract(data, '$.date') AS INTEGER), {_LOCAL}) < ? "
-            f"ORDER BY json_extract(data, '$.date') DESC LIMIT 12", (md, year)):
+            f"ORDER BY json_extract(data, '$.date') DESC LIMIT 48", (md, year)):
         p = json.loads(data)
-        if p.get("file"):
+        if p.get("file") and media.exists(root, p["file"]):
             photos.append({"file": p["file"], "date": int(p["date"]), "text": p.get("text") or ""})
+            if len(photos) >= 12:
+                break
     return {"day": f"{t.tm_mday:02d}.{t.tm_mon:02d}", "messages": messages, "photos": photos}
 
 

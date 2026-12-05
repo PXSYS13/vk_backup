@@ -18,9 +18,9 @@ const speed = [];          // [время, скачано файлов, байт
 const $ = (sel) => document.querySelector(sel);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 const num = (n) => Number(n || 0).toLocaleString('ru-RU');
-// Путь в архиве → адрес в программе. #m123 в конце — место сообщения на странице беседы
+// Путь в архиве → адрес в программе. #m123 / #p123 в конце — место сообщения или записи
 function archiveUrl(rel) {
-  const m = /^(.*?)(#m\d+)?$/.exec(String(rel));
+  const m = /^(.*?)(#[mp]\d+)?$/.exec(String(rel));
   return '/archive/' + m[1].split('/').map(encodeURIComponent).join('/') + (m[2] || '');
 }
 
@@ -224,7 +224,7 @@ async function runAction(btn, e) {
     await fn(btn, e);
   } finally {
     busyActs.delete(name);
-    for (const el of document.querySelectorAll(`[data-act="${name}"]`)) setBusy(el, false);
+    for (const el of document.querySelectorAll(`[data-act="${CSS.escape(name)}"]`)) setBusy(el, false);
   }
 }
 

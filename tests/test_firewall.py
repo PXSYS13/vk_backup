@@ -14,19 +14,30 @@ ROOT = __import__("pathlib").Path(__file__).resolve().parent.parent
 
 
 def test_host_allowed_only_vk_storage():
-    assert firewall.host_allowed("sun9-57.userapi.com")
-    assert firewall.host_allowed("psv4.userapi.com")
-    assert firewall.host_allowed("iv.okcdn.ru")
-    assert firewall.host_allowed("USERAPI.COM.")
-    for host in ("vk.com", "api.vk.com", "oauth.vk.com", "vk.ru", "login.vk.ru",  # сайт и API — нет
-                 "evil-userapi.com", "userapi.com.evil.ru", "example.org", "", "github.com"):
+    for host in (
+        "sun9-57.userapi.com",
+        "psv4.userapi.com",
+        "sun9-1.vkuserphoto.ru",
+        "sun9-1.vkuserphoto.com",
+        "iv.okcdn.ru",
+        "i.mycdn.me",
+        "psv4.vkuseraudio.net",
+        "vd1.vkuservideo.net",
+        "cdn1.vkusercdn.net",
+        "USERAPI.COM.",
+    ):
+        assert firewall.host_allowed(host), host
+    for host in (
+        "vk.com", "api.vk.com", "oauth.vk.com", "vk.ru", "api.vk.ru", "login.vk.ru", "vk.me",
+        "evil-userapi.com", "userapi.com.evil.ru", "mycdn.me.evil.ru", "example.org", "", "github.com",
+    ):
         assert not firewall.host_allowed(host), host
 
 
 def test_no_vk_site_or_api_in_allowlist():
     for domain in firewall.ALLOWED_DOMAINS:
         assert domain not in ("vk.com", "vk.ru", "vk.me")
-        assert not domain.endswith(("vk.com", "vk.ru"))
+        assert not domain.endswith(("vk.com", "vk.ru", "vk.me"))
 
 
 SCRIPT = textwrap.dedent("""
@@ -49,6 +60,10 @@ SCRIPT = textwrap.dedent("""
     attempt("udp", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("8.8.8.8", 53)))
     attempt("lookalike", lambda: socket.getaddrinfo("userapi.com.evil.ru", 443))
     attempt("vk_api", lambda: socket.getaddrinfo("api.vk.com", 443))
+    attempt("vk_api_ru", lambda: socket.getaddrinfo("api.vk.ru", 443))
+    attempt("vk_me", lambda: socket.getaddrinfo("vk.me", 443))
+    attempt("reverse_dns", lambda: socket.gethostbyaddr("1.1.1.1"))
+    attempt("getnameinfo", lambda: socket.getnameinfo(("1.1.1.1", 443), 0))
     attempt("net_redirect_target", lambda: net.download("https://example.org/x.jpg", __import__("pathlib").Path("x")))
     attempt("loopback", lambda: socket.getaddrinfo("127.0.0.1", 80))
     attempt("localhost", lambda: socket.getaddrinfo("localhost", 80))
@@ -62,10 +77,11 @@ def test_lock_blocks_everything_but_vk_storage(tmp_path):
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout.strip().splitlines()[-1])
     r = data["results"]
-    for name in ("dns", "urllib", "raw_ip", "udp", "lookalike", "vk_api", "net_redirect_target"):
+    for name in ("dns", "urllib", "raw_ip", "udp", "lookalike", "vk_api", "vk_api_ru", "vk_me",
+                 "reverse_dns", "getnameinfo", "net_redirect_target"):
         assert r[name] == "blocked", (name, r)
     assert r["loopback"] == "ok" and r["localhost"] == "ok"
-    assert data["blocked"] >= 7
+    assert data["blocked"] >= 11
 
 
 def test_lock_writes_journal(tmp_path):

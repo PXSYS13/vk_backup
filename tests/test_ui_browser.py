@@ -583,7 +583,9 @@ def test_stats_screen_and_tooltips(page: Page, built):
     stats.locator(".cols .col").first.hover()
     expect(page.locator("#tip")).to_be_visible()
     expect(page.locator("#tip")).not_to_have_text("")
-    for link in stats.locator("a[target=_blank]").all():
+    archive_links = stats.locator("a[target=_blank][href^='/archive/']").all()
+    assert archive_links
+    for link in archive_links:
         assert page.request.get(link.get_attribute("href")).status == 200
 
 
@@ -701,9 +703,17 @@ def test_flag_opens_after_first_backup_and_calms_down(page: Page, built):
 
 def test_flag_calms_after_a_link_click(page: Page, built):
     _open(page)
+    opened_urls: list[str] = []
+    page.context.route(
+        re.compile(r"^https://"),
+        lambda route: (opened_urls.append(route.request.url), route.fulfill(status=200, body="ok")),
+    )
     with page.context.expect_page() as tab:
         _flag_card(page).locator("a[data-link=telegram]").click()
-    assert tab.value.url.startswith("https://t.me/davronsv") or tab.value.url == "about:blank"
+    tab.value.wait_for_load_state("domcontentloaded")
+    assert tab.value.url.startswith("https://t.me/davronsv") or any(
+        u.startswith("https://t.me/davronsv") for u in opened_urls
+    )
     tab.value.close()
     expect(_flag_card(page)).to_have_count(0)
     stored = page.evaluate("JSON.parse(localStorage.getItem('vkb.flag'))")

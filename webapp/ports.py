@@ -75,7 +75,7 @@ async def csrf_guard(request, call_next):
     if site and site not in ("same-origin", "none") and request.url.path.startswith(("/api/", "/archive/")):
         return JSONResponse({"detail": "Forbidden site"}, status_code=403)
     if request.method in ("POST", "PUT", "DELETE", "PATCH"):
-        origin = request.headers.get("origin") or ""
+        origin = (request.headers.get("origin") or "").lower()
         if origin and origin not in _ALLOWED_ORIGINS:
             return JSONResponse({"detail": "Forbidden origin"}, status_code=403)
     return await call_next(request)
@@ -209,7 +209,7 @@ def open_browser_when_ready(host: str, port: int):
         time.sleep(0.5)
         try:
             conn = http.client.HTTPConnection(host, port, timeout=1)
-            conn.request("GET", "/api/status")
+            conn.request("GET", "/api/hello")
             resp = conn.getresponse()
             if resp.status == 200:
                 conn.close()

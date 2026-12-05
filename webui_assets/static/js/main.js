@@ -34,6 +34,7 @@ function route() {
   }
   if (name === 'security') api('/api/security').then((d) => { security = d; render.sig = null; render(); }).catch(() => {});
   if (name === 'dashboard') loadDashboard(true);
+  if (name === 'support' && backers.failed) { backers.failed = false; loadBackers(); }
   if (name === 'home') flagVisitPending = true;
   if (name !== 'search') $('#screen-search').innerHTML = '';
   if (name !== 'setup') setupUi.error = '';
@@ -107,6 +108,14 @@ async function refresh() {
   render();
 }
 
+function schedulePoll() {
+  clearTimeout(schedulePoll.t);
+  schedulePoll.t = setTimeout(async () => {
+    await refresh();
+    schedulePoll();
+  }, POLL_EVERY);
+}
+
 // ── Тема ──
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
@@ -131,9 +140,10 @@ document.addEventListener('mouseover', (e) => {
 document.addEventListener('mousemove', (e) => {
   const tip = $('#tip');
   if (tip.classList.contains('hidden')) return;
-  const x = Math.min(e.clientX + 14, window.innerWidth - tip.offsetWidth - 8);
+  const x = Math.max(8, Math.min(e.clientX + 14, window.innerWidth - tip.offsetWidth - 8));
+  const y = Math.max(8, Math.min(e.clientY + 16, window.innerHeight - tip.offsetHeight - 8));
   tip.style.left = `${x}px`;
-  tip.style.top = `${e.clientY + 16}px`;
+  tip.style.top = `${y}px`;
 });
 
 document.addEventListener('input', (e) => {
@@ -165,6 +175,5 @@ document.addEventListener('DOMContentLoaded', () => {
   hydrateIcons();
   syncThemeButton();
   route();
-  refresh();
-  setInterval(refresh, POLL_EVERY);
+  refresh().finally(schedulePoll);
 });

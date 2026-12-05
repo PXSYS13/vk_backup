@@ -51,7 +51,12 @@ CREATE TABLE IF NOT EXISTS media (
     error TEXT,
     tries INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS recovered_files (
+    ref_key TEXT PRIMARY KEY,
+    rel_path TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_media_status ON media(status, section);
+CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date, id);
 """
 
 
@@ -190,19 +195,31 @@ class Store:
 
     # ── Файлы ──
 
+    _MEDIA_UPSERT = (
+        "INSERT INTO media(path, url, section) VALUES (?, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET url=excluded.url, "
+        "tries=CASE WHEN media.url != excluded.url THEN 0 ELSE media.tries END, "
+        "error=CASE WHEN media.url != excluded.url THEN NULL ELSE media.error END, "
+        "status=CASE WHEN media.url != excluded.url THEN 'pending' ELSE media.status END "
+        "WHERE media.status != 'done'"
+    )
+
     def add_media(self, path: str, url: str, section: str) -> bool:
         """Файл в очередь. Уже скачанный не трогаем; у ждущего обновляем адрес — ВК выдаёт
         адреса файлов с подписью, и свежий адрес надёжнее старого. С новым адресом файл
         пробуется заново, даже если старый адрес устарел или не отвечал."""
         with self.tx() as c:
-            cur = c.execute(
-                "INSERT INTO media(path, url, section) VALUES (?, ?, ?) "
-                "ON CONFLICT(path) DO UPDATE SET url=excluded.url, "
-                "tries=CASE WHEN media.url != excluded.url THEN 0 ELSE media.tries END, "
-                "status=CASE WHEN media.url != excluded.url THEN 'pending' ELSE media.status END "
-                "WHERE media.status != 'done'",
-                (path, url, section))
+            cur = c.execute(self._MEDIA_UPSERT, (path, url, section))
             return cur.rowcount > 0
+
+    def add_media_many(self, items: Iterable[tuple[str, str, str]]) -> int:
+        """Пачка файлов в очередь за одну транзакцию — ускоряет импорт больших архивов на порядок."""
+        rows = list(items)
+        if not rows:
+            return 0
+        with self.tx() as c:
+            cur = c.executemany(self._MEDIA_UPSERT, rows)
+            return cur.rowcount
 
     def pending_media(self, limit: int = 200, max_tries: int = 3) -> list[tuple[str, str]]:
         rows = self._conn().execute(
@@ -256,6 +273,50 @@ class Store:
         return self._conn().execute(
             "SELECT error, COUNT(*) FROM media WHERE status='failed' GROUP BY error").fetchall()
 
+    def waiting_errors(self, max_tries: int = 3) -> list[tuple[str | None, int]]:
+        """Ждущие серверов ВК файлы по тексту ошибки: (ошибка, сколько файлов)."""
+        return self._conn().execute(
+            "SELECT error, COUNT(*) FROM media WHERE status='pending' AND tries >= ? GROUP BY error",
+            (max_tries,)).fetchall()
+
+    def waiting_media_items(self, limit: int = 20, max_tries: int = 3) -> list[dict]:
+        """Образцы файлов, ждущих серверов ВК, с текстом последней ошибки."""
+        rows = self._conn().execute(
+            "SELECT path, section, error FROM media WHERE status='pending' AND tries >= ? "
+            "ORDER BY rowid LIMIT ?",
+            (max_tries, limit)).fetchall()
+        return [{"path": p, "section": s, "error": e} for p, s, e in rows]
+
+    def unfinished_media(self, max_tries: int = 3) -> list[dict]:
+        """Все ещё не скачанные файлы с вычисленным статусом (failed / waiting / pending)."""
+        rows = self._conn().execute(
+            "SELECT path, url, section, "
+            "CASE WHEN status='pending' AND tries >= ? THEN 'waiting' ELSE status END AS st, "
+            "error, tries FROM media WHERE status != 'done' ORDER BY rowid",
+            (max_tries,)).fetchall()
+        return [
+            {"path": p, "url": u, "section": s, "status": st, "error": e, "tries": int(t)}
+            for p, u, s, st, e, t in rows
+        ]
+
     def retry_failed_media(self) -> int:
         with self.tx() as c:
             return c.execute("UPDATE media SET status='pending', tries=0 WHERE status='failed'").rowcount
+
+    # ── Восстановленные ссылки (не затираются повторным импортом архива) ──
+
+    def put_recovered_many(self, items: Iterable[tuple[str, str]]) -> int:
+        """Связывает ключ объекта ВК с путём локального файла, чтобы повторный импорт его не потерял."""
+        rows = [(str(k), str(p)) for k, p in items if k and p]
+        if rows:
+            with self.tx() as c:
+                c.executemany(
+                    "INSERT OR REPLACE INTO recovered_files(ref_key, rel_path) VALUES (?, ?)",
+                    rows,
+                )
+        return len(rows)
+
+    def recovered_map(self) -> dict[str, str]:
+        """Словарь {ref_key: rel_path} всех восстановленных файлов."""
+        rows = self._conn().execute("SELECT ref_key, rel_path FROM recovered_files").fetchall()
+        return {str(k): str(p) for k, p in rows}

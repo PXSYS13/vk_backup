@@ -155,8 +155,9 @@ def render_stats(store: Store, root: Path) -> str | None:
                     + _hbars([(g["title"], g["count"], g["sent"]) for g in groups], groups[0]["count"]) + "</div>")
 
     hours = s["hours"]
-    body.append(f'<div class="card"><h2>Когда вы пишете</h2><p class="muted"><b>{h(chrono)}</b>: {h(chrono_text)}. '
-                f'Самый активный час — {hours.index(max(hours)):02d}:00.</p>'
+    peak_hour_note = f" Самый активный час — {hours.index(max(hours)):02d}:00." if any(hours) else ""
+    body.append(f'<div class="card"><h2>Когда вы пишете</h2><p class="muted"><b>{h(chrono)}</b>: {h(chrono_text)}.'
+                f'{peak_hour_note}</p>'
                 + _vbars(hours, [f"{i:02d}" if i % 3 == 0 else "" for i in range(24)],
                          [f"{i:02d}:00–{i:02d}:59" for i in range(24)]) + "</div>")
     wd = s["weekdays"]
@@ -166,7 +167,11 @@ def render_stats(store: Store, root: Path) -> str | None:
     facts = []
     fm = s.get("first_message")
     if fm:
-        link = f' · <a href="{h(rel(fm["page"], 1))}">открыть</a>' if fm.get("page") else ""
+        link = ""
+        if fm.get("page"):
+            page_path, sep, frag = str(fm["page"]).rpartition("#")
+            href = rel(page_path, 1, fragment=frag) if sep else rel(str(fm["page"]), 1)
+            link = f' · <a href="{h(href)}">открыть</a>'
         who = "вы" if fm["out"] else fm["from"] or fm["chat"]
         facts.append(f'<div class="fact"><span class="tiny">Самое первое сообщение в архиве · {h(day(fm["date"]))}'
                      f'{link}</span><blockquote>{h(fm["text"][:400])}</blockquote>'
@@ -190,4 +195,5 @@ def render_stats(store: Store, root: Path) -> str | None:
                         + _hbars([(str(r["year"]), r["count"], None) for r in rows], max(r["count"] for r in rows))
                         + "</div>")
     write(root / "stats" / "index.html", page("Мой ВКонтакте в цифрах", "".join(body), 1))
-    return f"{plural(s['messages'], 'сообщение', 'сообщения', 'сообщений')} за {plural(len(years), 'год', 'года', 'лет')}"
+    span_note = f" за {plural(len(years), 'год', 'года', 'лет')}" if years else ""
+    return f"{plural(s['messages'], 'сообщение', 'сообщения', 'сообщений')}{span_note}"

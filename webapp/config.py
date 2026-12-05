@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 from vkbackup.backup import SECTIONS
+from vkbackup.files import write_text_atomic
 from webapp import paths
 
 
@@ -34,7 +34,5 @@ def save(archive: str, folder: str, sections: list[str], download: bool) -> dict
     data = {"archive": archive, "folder": folder,
             "sections": [s for s in SECTIONS if s in sections], "download": bool(download)}
     path: Path = paths.SETTINGS_FILE
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return data

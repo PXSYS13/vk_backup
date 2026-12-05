@@ -6,9 +6,11 @@ import html
 import os
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from vkbackup import APP_NAME, APP_VERSION
+from vkbackup.files import write_text_atomic
 
 # Страница архива не может ничего загрузить из интернета и не выполняет скриптов.
 # file: — чтобы Chrome и Edge показывали картинки соседних файлов при открытии с диска
@@ -50,18 +52,19 @@ def page(title: str, body: str, depth: int, *, wide: bool = False) -> str:
 
 
 def write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    write_text_atomic(path, text, encoding="utf-8")
 
 
-def rel(path: str, depth: int) -> str:
-    """Путь от корня архива → ссылка со страницы на глубине depth."""
-    return "../" * depth + path.replace(os.sep, "/").replace("#", "%23").replace("?", "%3F")
+def rel(path: str, depth: int, *, fragment: str = "") -> str:
+    """Путь от корня архива → ссылка со страницы на глубине depth (экранирует %, # и ?)."""
+    clean = path.replace(os.sep, "/").replace("%", "%25").replace("#", "%23").replace("?", "%3F")
+    tail = f"#{fragment}" if fragment else ""
+    return "../" * depth + clean + tail
 
 
 def day(ts: int) -> str:
+    if not ts:
+        return ""
     t = time.localtime(ts)
     return f"{t.tm_mday} {MONTHS[t.tm_mon - 1]} {t.tm_year}"
 
@@ -99,8 +102,27 @@ def vk_link(owner_id: int) -> str:
 
 
 def ext_link(url: str, text: str) -> str:
-    """Ссылка наружу: откроется только по клику и не передаст, откуда перешли."""
-    return f'<a href="{h(url)}" target="_blank" rel="noreferrer noopener">{h(text)}</a>'
+    """Ссылка наружу: только http(s), откроется только по клику и не передаст, откуда перешли."""
+    clean = (url or "").strip()
+    if not clean.lower().startswith(("http://", "https://")):
+        return h(text)
+    return f'<a href="{h(clean)}" target="_blank" rel="noreferrer noopener">{h(text)}</a>'
+
+
+def pager_html(current: int, total: int, href_for: Callable[[int], str], *, label: str = "") -> str:
+    """Компактная постраничная навигация с многоточием — общая для переписок и стены."""
+    if total <= 1:
+        return ""
+    links: list[str] = []
+    for i in range(1, total + 1):
+        if i == current:
+            links.append(f"<b>{i}</b>")
+        elif i in (1, total) or abs(i - current) <= 3:
+            links.append(f'<a href="{h(href_for(i))}">{i}</a>')
+        elif links[-1] != "…":
+            links.append("…")
+    prefix = f"{h(label)} " if label else ""
+    return f'<nav class="pager">{prefix}{"".join(links)}</nav>'
 
 
 _MENTION = re.compile(r"\[((?:id|club|public|event)\d+)\|([^\]]{1,200})\]")

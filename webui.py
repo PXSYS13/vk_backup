@@ -118,6 +118,10 @@ def main() -> None:
         server.run(sockets=[sock])
     except KeyboardInterrupt:
         pass
+    finally:
+        if api.backup.running():
+            api.backup.stop()
+            api.backup.wait(5)
 
 
 if __name__ == "__main__":

@@ -34,7 +34,7 @@ function renderStats() {
   const span = years.length ? (years.length > 1 ? `${years[0].year}–${years[years.length - 1].year}` : `${years[0].year}`) : '';
   const pages = Math.floor((s.chars || 0) / 1800);
   const tiles = `<div class="tiles">
-    <div class="tile hero-tile"><b>${num(s.messages)}</b><span>${word(s.messages, 'сообщение', 'сообщения', 'сообщений')} за ${span}</span></div>
+    <div class="tile hero-tile"><b>${num(s.messages)}</b><span>${word(s.messages, 'сообщение', 'сообщения', 'сообщений')}${span ? ` за ${span}` : ''}</span></div>
     <div class="tile"><b>${num(s.sent)}</b><span>написали вы · ${s.messages ? Math.round(s.sent * 100 / s.messages) : 0}%</span></div>
     <div class="tile"><b>${num(s.words)}</b><span>${word(s.words, 'слово', 'слова', 'слов')} от вас — ${plural(pages, 'страница', 'страницы', 'страниц')} книги</span></div>
     <div class="tile"><b>${num(years.length)}</b><span>${word(years.length, 'год', 'года', 'лет')} переписки${s.registered ? ` · в ВК с ${esc(s.registered)}` : ''}</span></div></div>`;
@@ -55,13 +55,14 @@ function renderStats() {
   const peopleCard = people ? `<div class="card"><div class="card-head"><div class="grow"><h2>Главные собеседники</h2><div class="tiny">Нажмите — откроется переписка</div></div></div>
     <div class="legend"><span><i></i>вы</span><span><i class="b"></i>собеседник</span></div><div class="people">${people}</div></div>` : '';
   const hours = s.hours || [];
-  const peakHour = hours.indexOf(Math.max(...hours));
+  const hasHours = hours.some((v) => v > 0);
+  const peakHour = hasHours ? hours.indexOf(Math.max(...hours)) : -1;
   const [chrono, chronoText] = CHRONO[s.chronotype] || CHRONO.day;
   const hoursCard = `<div class="card"><div class="card-head"><div class="grow"><h2>Когда вы пишете</h2>
-    <div class="tiny">${esc(chronoText)}. Самый активный час — ${String(peakHour).padStart(2, '0')}:00</div></div><span class="badge">${esc(chrono)}</span></div>
+    <div class="tiny">${esc(chronoText)}${peakHour >= 0 ? `. Самый активный час — ${String(peakHour).padStart(2, '0')}:00` : ''}</div></div><span class="badge">${esc(chrono)}</span></div>
     ${cols(hours, hours.map((_, i) => (i % 3 ? '' : String(i).padStart(2, '0'))), hours.map((v, i) => `${String(i).padStart(2, '0')}:00–${String(i).padStart(2, '0')}:59 — ${plural(v, 'сообщение', 'сообщения', 'сообщений')}`))}</div>`;
   const wd = s.weekdays || [];
-  const wdCard = `<div class="card"><h2>Дни недели</h2>${bars(WEEKDAYS.map((d, i) => [d, wd[i]]), Math.max(...wd))}</div>`;
+  const wdCard = `<div class="card"><h2>Дни недели</h2>${bars(WEEKDAYS.map((d, i) => [d, wd[i] || 0]), Math.max(0, ...wd))}</div>`;
   const fm = s.first_message;
   const firstCard = fm ? `<div class="card"><h2>Самое первое сообщение в архиве</h2><div class="tiny">${esc(day(fm.date))} · ${esc(fm.out ? 'вы' : (fm.from || fm.chat))} · «${esc(fm.chat)}»</div>
     <div class="quote">${esc(fm.text.slice(0, 400))}</div>${fm.page ? `<div class="row mt-12"><a class="btn small" href="${archiveUrl(fm.page)}" target="_blank" rel="noopener">${icon('external')}Открыть переписку</a></div>` : ''}</div>` : '';

@@ -8,8 +8,9 @@ from __future__ import annotations
 import zlib
 from pathlib import Path
 
+from vkbackup.files import write_text_atomic
 from vkbackup.render import att
-from vkbackup.render.base import avatar, clock, day, h, page, plural, rel, vk_link, vk_text, when, write
+from vkbackup.render.base import avatar, clock, day, h, page, pager_html, plural, rel, vk_link, vk_text, when, write
 from vkbackup.store import Store
 
 PER_PAGE = 1000
@@ -23,19 +24,21 @@ def page_name(n: int) -> str:
 
 
 def render_all(store: Store, root: Path, me_name: str) -> int:
+    recovered = store.recovered_map()
     chats = []
     for conv in store.all("conversation"):
         peer_id = int(conv["peer_id"])
         count = store.message_count(peer_id)
         if not count:
             continue
-        first, last = _render_chat(store, root, conv, count, me_name)
+        first, last = _render_chat(store, root, conv, count, me_name, recovered)
         chats.append((last, conv, count, first))
     chats.sort(key=lambda c: c[0], reverse=True)
     items = []
     for last, conv, count, first in chats:
         title = conv.get("title") or str(conv["peer_id"])
-        sub = f"{plural(count, 'сообщение', 'сообщения', 'сообщений')} · {day(first)} — {day(last)}"
+        period = f" · {day(first)} — {day(last)}" if first and last else (f" · {day(last)}" if last else "")
+        sub = f"{plural(count, 'сообщение', 'сообщения', 'сообщений')}{period}"
         items.append(
             f'<a class="item" href="{h(rel(conv["dir"] + "/" + page_name(1), 1))}">{avatar(title, conv["peer_id"])}'
             f'<span class="grow"><span class="name">{h(title)}</span><br><span class="sub">{h(sub)}</span></span>'
@@ -49,7 +52,8 @@ def render_all(store: Store, root: Path, me_name: str) -> int:
     return len(chats)
 
 
-def _render_chat(store: Store, root: Path, conv: dict, count: int, me_name: str) -> tuple[int, int]:
+def _render_chat(store: Store, root: Path, conv: dict, count: int, me_name: str,
+                 recovered: dict[str, str]) -> tuple[int, int]:
     peer_id = int(conv["peer_id"])
     folder = conv["dir"]
     title = conv.get("title") or str(peer_id)
@@ -64,38 +68,29 @@ def _render_chat(store: Store, root: Path, conv: dict, count: int, me_name: str)
     first = last = 0
     for msg in store.messages(peer_id):
         date = int(msg.get("date") or 0)
-        first = first or date
-        last = max(last, date)
+        if date:
+            first = date if not first or date < first else first
+            last = max(last, date)
         if n and n % PER_PAGE == 0:
             _write_chat_page(root, folder, title, link, page_no, pages, buf, depth, count)
             buf, page_no, prev, last_day = [], page_no + 1, None, None
-        if day(date) != last_day:
-            last_day = day(date)
+        cur_day = day(date) or "Без даты"
+        if cur_day != last_day:
+            last_day = cur_day
             buf.append(f'<div class="day">{h(last_day)}</div>')
             prev = None
-        buf.append(_message(msg, prev, depth, root, me_name))
-        txt += _message_txt(msg, root, me_name)
+        buf.append(_message(msg, prev, depth, root, me_name, peer_id, recovered))
+        txt += _message_txt(msg, root, me_name, peer_id, recovered)
         prev = None if msg.get("service") and not msg.get("text") else msg
         n += 1
     _write_chat_page(root, folder, title, link, page_no, pages, buf, depth, count)
-    (root / folder).mkdir(parents=True, exist_ok=True)
-    (root / folder / "messages.txt").write_text("\n".join(txt) + "\n", encoding="utf-8")
+    write_text_atomic(root / folder / "messages.txt", "\n".join(txt) + "\n", encoding="utf-8")
     return first, last
 
 
 def _write_chat_page(root: Path, folder: str, title: str, link: str, n: int, pages: int,
                      buf: list[str], depth: int, count: int) -> None:
-    pager = ""
-    if pages > 1:
-        links: list[str] = []
-        for i in range(1, pages + 1):
-            if i == n:
-                links.append(f"<b>{i}</b>")
-            elif i in (1, pages) or abs(i - n) <= 3:
-                links.append(f'<a href="{page_name(i)}">{i}</a>')
-            elif links[-1] != "…":
-                links.append("…")
-        pager = f'<nav class="pager">Страницы: {"".join(links)}</nav>'
+    pager = pager_html(n, pages, page_name, label="Страницы:")
     vk = f' · <a href="{h(link)}" target="_blank" rel="noreferrer noopener">страница в ВК</a>' if link else ""
     body = (f'<div class="crumbs"><a href="{"../" * depth}index.html">Архив</a> / '
             f'<a href="{"../" * (depth - 1)}index.html">Переписки</a></div>'
@@ -110,7 +105,8 @@ def _who(msg: dict, me_name: str) -> str:
     return me_name if msg.get("out") and me_name else str(msg.get("from_name") or "")
 
 
-def _message(msg: dict, prev: dict | None, depth: int, root: Path, me_name: str) -> str:
+def _message(msg: dict, prev: dict | None, depth: int, root: Path, me_name: str,
+             peer_id: int, recovered: dict[str, str]) -> str:
     date = int(msg.get("date") or 0)
     if msg.get("service") and not msg.get("text") and not msg.get("attachments"):
         return f'<div class="service">{h(msg["service"])} · {h(clock(date))}</div>'
@@ -129,7 +125,8 @@ def _message(msg: dict, prev: dict | None, depth: int, root: Path, me_name: str)
         inner += f'<div class="text">{vk_text(str(msg["text"]))}</div>'
     if msg.get("service"):
         inner += f'<div class="tiny">{h(msg["service"])}</div>'
-    inner += att.render(msg.get("attachments"), depth, root)
+    ref_prefix = f"msg:{peer_id}:{msg['id']}" if msg.get("id") else None
+    inner += att.render(msg.get("attachments"), depth, root, recovered=recovered, ref_prefix=ref_prefix)
     edited = '<span class="edited">изменено</span> ' if msg.get("edited") else ""
     side = "out" if msg.get("out") else "in"
     return (f'<div class="msg {side}{" joined" if joined else ""}" id="m{h(msg.get("id"))}">'
@@ -137,11 +134,14 @@ def _message(msg: dict, prev: dict | None, depth: int, root: Path, me_name: str)
             f'<span class="time">{edited}{h(clock(date))}</span></div></div>')
 
 
-def _message_txt(msg: dict, root: Path, me_name: str) -> list[str]:
+def _message_txt(msg: dict, root: Path, me_name: str,
+                 peer_id: int, recovered: dict[str, str]) -> list[str]:
     head = f"[{when(int(msg.get('date') or 0))}] {_who(msg, me_name)}"
     if msg.get("service") and not msg.get("text") and not msg.get("attachments"):
         return [f"[{when(int(msg.get('date') or 0))}] {msg['service']}"]
     body = str(msg.get("text") or "").split("\n")
     lines = [f"{head}: {body[0]}"] + [f"    {line}" for line in body[1:]]
-    lines += [f"    {a}" for a in att.text_summary(msg.get("attachments"), root)]
+    ref_prefix = f"msg:{peer_id}:{msg['id']}" if msg.get("id") else None
+    lines += [f"    {a}" for a in att.text_summary(msg.get("attachments"), root,
+                                                   recovered=recovered, ref_prefix=ref_prefix)]
     return lines

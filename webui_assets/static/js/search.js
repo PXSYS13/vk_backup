@@ -3,7 +3,7 @@
 
 const SEARCH_PAGE = 100;
 const SEARCH_MAX = 500;    // больше программа за раз не отдаёт (SEARCH_LIMIT в webapp/api.py)
-const search = {q: '', peer: '', limit: SEARCH_PAGE, res: null, timer: null, chats: null};
+const search = {q: '', peer: '', limit: SEARCH_PAGE, res: null, timer: null, chats: null, chatsKey: null};
 
 function highlight(text, q) {
   const low = text.toLowerCase();
@@ -49,10 +49,14 @@ function chatOptions() {
 }
 
 async function loadChats() {
-  if (search.chats || loadChats.busy) return;
+  const r = state && state.result;
+  const key = r ? JSON.stringify([state.settings.folder, r.chats, r.messages]) : null;
+  if (!key || loadChats.busy || (search.chats && search.chatsKey === key)) return;
   loadChats.busy = true;
   try {
     search.chats = (await api('/api/chats')).chats;
+    search.chatsKey = key;
+    if (search.peer && !search.chats.some((c) => String(c.peer_id) === search.peer)) search.peer = '';
     const sel = $('#q-peer');
     if (sel) sel.innerHTML = chatOptions();
   } catch (e) { /* без фильтра поиск всё равно работает */ } finally { loadChats.busy = false; }
